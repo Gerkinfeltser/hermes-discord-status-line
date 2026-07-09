@@ -89,6 +89,17 @@ def _get_context_window(provider: str, model: str) -> int:
     return window
 
 
+def _format_ctx_pct(input_tokens: int, ctx_window: int) -> str:
+    if not ctx_window:
+        return "?%"
+    pct = (input_tokens / ctx_window) * 100 if ctx_window else 0.0
+    if input_tokens > 0 and pct < 1:
+        return "<1%"
+    if pct < 10:
+        return "0%" if input_tokens == 0 else f"{pct:.1f}%"
+    return f"{pct:.0f}%"
+
+
 # ---------------------------------------------------------------------------
 # Token formatting
 # ---------------------------------------------------------------------------
@@ -220,9 +231,9 @@ def _build_status_line() -> str:
     model = stats.get("last_model", "?")
 
     ctx_window = _get_context_window(provider, model)
-    if ctx_window and input_tokens:
-        ctx_pct = f"{int(input_tokens / ctx_window * 100)}%"
-        tokens = f"( {_fmt_tokens(input_tokens)}/{_fmt_tokens(ctx_window)} )"
+    if ctx_window and input_tokens is not None:
+        ctx_pct = _format_ctx_pct(int(input_tokens), ctx_window)
+        tokens = f"( {_fmt_tokens(int(input_tokens))}/{_fmt_tokens(ctx_window)} )"
     else:
         ctx_pct = "?%"
         tokens = ""
