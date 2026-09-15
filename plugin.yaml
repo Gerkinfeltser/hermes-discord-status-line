@@ -5,3 +5,5 @@ author: "Hermana"
 python: ">=3.11"
 hooks:
   - post_api_request
+provides_hooks:
+  - post_api_request
