@@ -18,4 +18,4 @@
 #   {provider}       - API provider (e.g. "openrouter", "anthropic")
 #   {session_id}     - the Hermes session ID this response belongs to
 
-template: "> -# *{duration} ⋅ {ctx_pct} ⋅ {tokens} ⋅ {model}* `session:{session_id}`"
+template: "> -# `{session_id}` *{duration} ⋅ {ctx_pct} ⋅ {tokens} ⋅ {model}*"

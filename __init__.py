@@ -85,6 +85,17 @@ def _get_context_window(provider: str, model: str) -> int:
     except Exception:
         window = 0
 
+    # Fallback: try reading context_length from Hermes config
+    if not window:
+        try:
+            from hermes_cli.config import read_raw_config
+            cfg = read_raw_config()
+            ctx = (cfg or {}).get('model', {}).get('context_length')
+            if ctx:
+                window = int(ctx)
+        except Exception:
+            pass
+
     _ctx_window_cache[cache_key] = window
     return window
 
@@ -157,10 +168,28 @@ def _apply_patch() -> None:
     deferred-loaded and may not be available during plugin register().
     """
     global _PATCHED, _orig_send
-    try:
-        from hermes_plugins.discord_platform.adapter import DiscordAdapter
-    except ImportError:
-        # Not loaded yet — caller will retry on next hook invocation
+
+    # The gateway's plugin loader registers the Discord adapter under its
+    # loader-namespace name (e.g. `hermes_plugins.platforms__discord.adapter`),
+    # which is a DIFFERENT module object than the editable-install namespace
+    # (`plugins.platforms.discord.adapter`). Patching the wrong object is
+    # invisible to the gateway. So: find the live module in sys.modules.
+    import sys
+
+    adapter_mod = sys.modules.get("hermes_plugins.platforms__discord.adapter")
+    if adapter_mod is None:
+        for name, mod in sys.modules.items():
+            if "discord" in name and "adapter" in name and hasattr(mod, "DiscordAdapter"):
+                adapter_mod = mod
+                break
+    if adapter_mod is None:
+        # Platform not loaded yet — caller retries on next hook invocation
+        return
+
+    DiscordAdapter = adapter_mod.DiscordAdapter
+    # Guard: never patch twice (module state resets across gateway restarts)
+    if getattr(DiscordAdapter.send, "__name__", "") == "_patched_send":
+        _PATCHED = True
         return
 
     _orig_send = DiscordAdapter.send
@@ -170,10 +199,12 @@ def _apply_patch() -> None:
 
         # Call original send to deliver the main message
         result = await _orig_send(self, chat_id, content, reply_to, metadata)
+        logger.info("status-line: patched send called, success=%s err=%s followup_guard=%s", getattr(result, "success", "?"), getattr(result, "error", None), _sending_followup)
 
         # Send follow-up status line if response succeeded and we have stats
         if result.success and not _sending_followup:
             line = _build_status_line()
+            logger.info("status-line: followup decision, line=%r", line)
             if line:
                 await _send_followup(self, chat_id, line, metadata)
 
@@ -205,6 +236,7 @@ def _on_post_api_request(**kwargs) -> None:
     _accumulator["tool_call_count"] = kwargs.get("assistant_tool_call_count", 0)
     _accumulator["content_chars"] = kwargs.get("assistant_content_chars", 0)
     _accumulator["session_id"] = kwargs.get("session_id", "")
+    logger.info("status-line: hook fired keys=%s usage=%s model=%s", sorted(kwargs.keys()), bool(kwargs.get("usage")), kwargs.get("response_model") or kwargs.get("model"))
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +250,7 @@ def _build_status_line() -> str:
     _reset()
 
     if not stats or not stats.get("last_model"):
+        logger.info("status-line: build empty (stats=%s)", sorted(stats.keys()) if stats else "none")
         return ""
 
     duration = _fmt_duration(stats["total_duration"])
