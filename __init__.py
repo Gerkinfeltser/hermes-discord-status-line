@@ -199,12 +199,10 @@ def _apply_patch() -> None:
 
         # Call original send to deliver the main message
         result = await _orig_send(self, chat_id, content, reply_to, metadata)
-        logger.info("status-line: patched send called, success=%s err=%s followup_guard=%s", getattr(result, "success", "?"), getattr(result, "error", None), _sending_followup)
 
         # Send follow-up status line if response succeeded and we have stats
         if result.success and not _sending_followup:
             line = _build_status_line()
-            logger.info("status-line: followup decision, line=%r", line)
             if line:
                 await _send_followup(self, chat_id, line, metadata)
 
@@ -236,7 +234,6 @@ def _on_post_api_request(**kwargs) -> None:
     _accumulator["tool_call_count"] = kwargs.get("assistant_tool_call_count", 0)
     _accumulator["content_chars"] = kwargs.get("assistant_content_chars", 0)
     _accumulator["session_id"] = kwargs.get("session_id", "")
-    logger.info("status-line: hook fired keys=%s usage=%s model=%s", sorted(kwargs.keys()), bool(kwargs.get("usage")), kwargs.get("response_model") or kwargs.get("model"))
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +247,6 @@ def _build_status_line() -> str:
     _reset()
 
     if not stats or not stats.get("last_model"):
-        logger.info("status-line: build empty (stats=%s)", sorted(stats.keys()) if stats else "none")
         return ""
 
     duration = _fmt_duration(stats["total_duration"])
