@@ -274,6 +274,14 @@ def _on_post_api_request(**kwargs) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _shorten_session_id(session_id: str) -> str:
+    """Shorten a session id GitHub-style: last segment, first 7 chars + '…'."""
+    if not session_id:
+        return ""
+    tail = session_id.rsplit(":", 1)[-1]
+    return tail[:7] + "…" if len(tail) > 7 else tail
+
+
 def _build_status_line() -> str:
     """Read and clear the accumulator. Return formatted status line or ''."""
     stats = dict(_accumulator)
@@ -325,7 +333,7 @@ def _build_status_line() -> str:
         "tool_calls": tool_calls,
         "chars": chars,
         "provider": provider,
-        "session_id": stats.get("session_id", ""),
+        "session_id": _shorten_session_id(stats.get("session_id", "")),
     }
 
     template = _get_template()
