@@ -209,8 +209,41 @@ def _apply_patch() -> None:
         return result
 
     DiscordAdapter.send = _patched_send
+
+    # Streamed replies bypass send() entirely (gateway suppresses the final
+    # send when streaming already delivered the reply), so also emit from
+    # the per-turn completion hook. _build_status_line() is idempotent
+    # (consume-on-read), so send-path and completion-path never double-post.
+    _orig_complete = DiscordAdapter.on_processing_complete
+
+    async def _patched_complete(self, event, outcome):
+        try:
+            await _orig_complete(self, event, outcome)
+        finally:
+            try:
+                if _sending_followup:
+                    return
+                if getattr(outcome, "name", "") != "SUCCESS":
+                    return
+                line = _build_status_line()
+                if not line:
+                    return
+                source = getattr(event, "source", None)
+                meta = {
+                    "chat_id": getattr(source, "chat_id", None),
+                    "thread_id": getattr(source, "thread_id", None),
+                }
+                meta = {k: v for k, v in meta.items() if v}
+                chat_id = meta.get("thread_id") or meta.get("chat_id")
+                if not chat_id:
+                    return
+                await _send_followup(self, chat_id, line, meta)
+            except Exception:
+                logger.warning("status-line: follow-up from completion hook failed", exc_info=True)
+
+    DiscordAdapter.on_processing_complete = _patched_complete
     _PATCHED = True
-    logger.info("status-line: DiscordAdapter.send patched (deferred)")
+    logger.info("status-line: DiscordAdapter.send + on_processing_complete patched (deferred)")
 
 
 # ---------------------------------------------------------------------------
