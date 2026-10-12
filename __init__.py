@@ -3,9 +3,6 @@ message after each response.
 
 Template is configured in config.yaml alongside this file.
 
-Default template:
-    -# *{duration} ⋅ {ctx_pct} ⋅ {tokens} ⋅ {model}*
-
 Available variables: {duration}, {ctx_pct}, {tokens}, {model}, {call_count}, {input_tokens}, {output_tokens}, {total_tokens}, {cache_pct}, {finish_reason}, {msg_count}, {tool_calls}, {chars}, {provider}, {session_id}
 
 Enable/disable: load or unload the plugin. Plugin exists = enabled.
@@ -149,12 +146,14 @@ _PATCHED: bool = False
 _orig_send: Any = None
 
 
-async def _send_followup(self, chat_id: str, line: str, metadata: Any) -> None:
-    """Send the status line as a bare follow-up message."""
+async def _dispatch_followup(self, chat_id: str, metadata: Any) -> None:
+    """Send the status line as a bare follow-up message (re-entrancy guarded)."""
     global _sending_followup
     _sending_followup = True
     try:
-        await _orig_send(self, chat_id, line, reply_to=None, metadata=metadata)
+        line = _build_status_line()
+        if line:
+            await _orig_send(self, chat_id, line, reply_to=None, metadata=metadata)
     except Exception:
         logger.warning("status-line: failed to send follow-up", exc_info=True)
     finally:
@@ -195,16 +194,12 @@ def _apply_patch() -> None:
     _orig_send = DiscordAdapter.send
 
     async def _patched_send(self, chat_id, content, reply_to=None, metadata=None):
-        global _sending_followup
-
         # Call original send to deliver the main message
         result = await _orig_send(self, chat_id, content, reply_to, metadata)
 
         # Send follow-up status line if response succeeded and we have stats
         if result.success and not _sending_followup:
-            line = _build_status_line()
-            if line:
-                await _send_followup(self, chat_id, line, metadata)
+            await _dispatch_followup(self, chat_id, metadata)
 
         return result
 
@@ -212,34 +207,20 @@ def _apply_patch() -> None:
 
     # Streamed replies bypass send() entirely (gateway suppresses the final
     # send when streaming already delivered the reply), so also emit from
-    # the per-turn completion hook. _build_status_line() is idempotent
-    # (consume-on-read), so send-path and completion-path never double-post.
+    # the per-turn completion hook. _build_status_line() is consume-on-read,
+    # so send-path and completion-path never double-post.
     _orig_complete = DiscordAdapter.on_processing_complete
 
     async def _patched_complete(self, event, outcome):
         try:
             await _orig_complete(self, event, outcome)
         finally:
-            try:
-                if _sending_followup:
-                    return
-                if getattr(outcome, "name", "") != "SUCCESS":
-                    return
-                line = _build_status_line()
-                if not line:
-                    return
-                source = getattr(event, "source", None)
-                meta = {
-                    "chat_id": getattr(source, "chat_id", None),
-                    "thread_id": getattr(source, "thread_id", None),
-                }
-                meta = {k: v for k, v in meta.items() if v}
-                chat_id = meta.get("thread_id") or meta.get("chat_id")
-                if not chat_id:
-                    return
-                await _send_followup(self, chat_id, line, meta)
-            except Exception:
-                logger.warning("status-line: follow-up from completion hook failed", exc_info=True)
+            if _sending_followup or getattr(outcome, "name", "") != "SUCCESS":
+                return
+            source = getattr(event, "source", None)
+            chat_id = getattr(source, "thread_id", None) or getattr(source, "chat_id", None)
+            if chat_id:
+                await _dispatch_followup(self, chat_id, {})
 
     DiscordAdapter.on_processing_complete = _patched_complete
     _PATCHED = True
@@ -257,16 +238,20 @@ def _on_post_api_request(**kwargs) -> None:
     if not _PATCHED:
         _apply_patch()
 
-    _accumulator["total_duration"] = _accumulator.get("total_duration", 0.0) + float(kwargs.get("api_duration", 0))
-    _accumulator["last_usage"] = kwargs.get("usage")
-    _accumulator["last_model"] = kwargs.get("response_model") or kwargs.get("model", "?")
-    _accumulator["last_provider"] = kwargs.get("provider", "")
-    _accumulator["call_count"] = _accumulator.get("call_count", 0) + 1
-    _accumulator["finish_reason"] = kwargs.get("finish_reason", "")
-    _accumulator["message_count"] = kwargs.get("message_count", 0)
-    _accumulator["tool_call_count"] = kwargs.get("assistant_tool_call_count", 0)
-    _accumulator["content_chars"] = kwargs.get("assistant_content_chars", 0)
-    _accumulator["session_id"] = kwargs.get("session_id", "")
+    acc = _accumulator
+    acc["total_duration"] = acc.get("total_duration", 0.0) + float(kwargs.get("api_duration", 0))
+    acc["call_count"] = acc.get("call_count", 0) + 1
+    for acc_key, kwarg, default in (
+        ("last_usage", "usage", None),
+        ("finish_reason", "finish_reason", ""),
+        ("session_id", "session_id", ""),
+        ("message_count", "message_count", 0),
+        ("content_chars", "assistant_content_chars", 0),
+        ("tool_call_count", "assistant_tool_call_count", 0),
+    ):
+        acc[acc_key] = kwargs.get(kwarg, default)
+    acc["last_model"] = kwargs.get("response_model") or kwargs.get("model", "?")
+    acc["last_provider"] = kwargs.get("provider", "")
 
 
 # ---------------------------------------------------------------------------
