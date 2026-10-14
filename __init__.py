@@ -55,9 +55,6 @@ def reload_config() -> None:
 
 _accumulator: Dict[str, Any] = {}
 
-# Re-entrancy guard: the follow-up send also goes through the monkey-patch
-_sending_followup: bool = False
-
 
 def _reset() -> None:
     _accumulator.clear()
@@ -143,30 +140,25 @@ def _fmt_duration(seconds: float) -> str:
 # ---------------------------------------------------------------------------
 
 _PATCHED: bool = False
-_orig_send: Any = None
 
 
 async def _dispatch_followup(self, chat_id: str, metadata: Any) -> None:
-    """Send the status line as a bare follow-up message (re-entrancy guarded)."""
-    global _sending_followup
-    _sending_followup = True
+    """Send the status line as a bare follow-up message."""
     try:
         line = _build_status_line()
         if line:
-            await _orig_send(self, chat_id, line, reply_to=None, metadata=metadata)
+            await self.send(chat_id, line, reply_to=None, metadata=metadata)
     except Exception:
         logger.warning("status-line: failed to send follow-up", exc_info=True)
-    finally:
-        _sending_followup = False
 
 
 def _apply_patch() -> None:
-    """Import DiscordAdapter and apply the send-patch.
+    """Import DiscordAdapter and apply the completion-hook patch.
     
     Called lazily on first use because the Discord platform adapter is
     deferred-loaded and may not be available during plugin register().
     """
-    global _PATCHED, _orig_send
+    global _PATCHED
 
     # The gateway's plugin loader registers the Discord adapter under its
     # loader-namespace name (e.g. `hermes_plugins.platforms__discord.adapter`),
@@ -187,35 +179,21 @@ def _apply_patch() -> None:
 
     DiscordAdapter = adapter_mod.DiscordAdapter
     # Guard: never patch twice (module state resets across gateway restarts)
-    if getattr(DiscordAdapter.send, "__name__", "") == "_patched_send":
+    if getattr(DiscordAdapter.on_processing_complete, "__name__", "") == "_patched_complete":
         _PATCHED = True
         return
 
-    _orig_send = DiscordAdapter.send
-
-    async def _patched_send(self, chat_id, content, reply_to=None, metadata=None):
-        # Call original send to deliver the main message
-        result = await _orig_send(self, chat_id, content, reply_to, metadata)
-
-        # Send follow-up status line if response succeeded and we have stats
-        if result.success and not _sending_followup:
-            await _dispatch_followup(self, chat_id, metadata)
-
-        return result
-
-    DiscordAdapter.send = _patched_send
-
-    # Streamed replies bypass send() entirely (gateway suppresses the final
-    # send when streaming already delivered the reply), so also emit from
-    # the per-turn completion hook. _build_status_line() is consume-on-read,
-    # so send-path and completion-path never double-post.
+    # Single emitter: the per-turn completion hook fires exactly once per
+    # turn (streamed AND non-streamed). The old send-patch was a second
+    # emitter and raced the completion hook into double-posting, so it is
+    # gone. _build_status_line() is consume-on-read.
     _orig_complete = DiscordAdapter.on_processing_complete
 
     async def _patched_complete(self, event, outcome):
         try:
             await _orig_complete(self, event, outcome)
         finally:
-            if _sending_followup or getattr(outcome, "name", "") != "SUCCESS":
+            if getattr(outcome, "name", "") != "SUCCESS":
                 return
             source = getattr(event, "source", None)
             chat_id = getattr(source, "thread_id", None) or getattr(source, "chat_id", None)
@@ -224,7 +202,7 @@ def _apply_patch() -> None:
 
     DiscordAdapter.on_processing_complete = _patched_complete
     _PATCHED = True
-    logger.info("status-line: DiscordAdapter.send + on_processing_complete patched (deferred)")
+    logger.info("status-line: DiscordAdapter.on_processing_complete patched (deferred)")
 
 
 # ---------------------------------------------------------------------------
