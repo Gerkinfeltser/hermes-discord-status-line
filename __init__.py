@@ -9,11 +9,9 @@ Enable/disable: load or unload the plugin. Plugin exists = enabled.
 Remove from ~/.hermes/plugins/ to disable.
 """
 
-from __future__ import annotations
-
 import logging
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
 import yaml
 
@@ -24,36 +22,24 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 _DEFAULT_TEMPLATE = "> -# *{duration} ⋅ {ctx_pct} ⋅ {tokens} ⋅ {model}*"
-_config_cache: Dict[str, Any] | None = None
-
-
-def _load_config() -> Dict[str, Any]:
-    global _config_cache
-    if _config_cache is not None:
-        return _config_cache
-    cfg_path = Path(__file__).parent / "config.yaml"
-    try:
-        with open(cfg_path) as f:
-            data = yaml.safe_load(f) or {}
-        _config_cache = data
-    except Exception:
-        data = {}
-    return data
+_config_cache: dict | None = None
 
 
 def _get_template() -> str:
-    return _load_config().get("template", _DEFAULT_TEMPLATE)
-
-
-def reload_config() -> None:
     global _config_cache
-    _config_cache = None
+    if _config_cache is None:
+        try:
+            with open(Path(__file__).parent / "config.yaml") as f:
+                _config_cache = yaml.safe_load(f) or {}
+        except Exception:
+            _config_cache = {}
+    return _config_cache.get("template", _DEFAULT_TEMPLATE)
 
 # ---------------------------------------------------------------------------
 # Accumulator
 # ---------------------------------------------------------------------------
 
-_accumulator: Dict[str, Any] = {}
+_accumulator: dict = {}
 
 
 def _reset() -> None:
@@ -64,7 +50,7 @@ def _reset() -> None:
 # Context window lookup (cached per model)
 # ---------------------------------------------------------------------------
 
-_ctx_window_cache: Dict[str, int] = {}
+_ctx_window_cache: dict = {}
 
 
 def _get_context_window(provider: str, model: str) -> int:
