@@ -13,7 +13,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
-import yaml
+# PyYAML is not in the Hermes venv since Python 3.14; ruamel.yaml is.
+from ruamel.yaml import YAML
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +31,7 @@ def _get_template() -> str:
     if _config_cache is None:
         try:
             with open(Path(__file__).parent / "config.yaml") as f:
-                _config_cache = yaml.safe_load(f) or {}
+                _config_cache = YAML(typ="safe").load(f) or {}
         except Exception:
             _config_cache = {}
     return _config_cache.get("template", _DEFAULT_TEMPLATE)
@@ -132,8 +133,14 @@ async def _dispatch_followup(self, chat_id: str, metadata: Any) -> None:
     """Send the status line as a bare follow-up message."""
     try:
         line = _build_status_line()
+        logger.debug("status-line: [diag] dispatch chat=%s line=%r", chat_id, line)
         if line:
-            await self.send(chat_id, line, reply_to=None, metadata=metadata)
+            res = await self.send(chat_id, line, reply_to=None, metadata=metadata)
+            logger.debug(
+                "status-line: [diag] send result success=%s error=%s msg_id=%s",
+                getattr(res, "success", None), getattr(res, "error", None),
+                getattr(res, "message_id", None),
+            )
     except Exception:
         logger.warning("status-line: failed to send follow-up", exc_info=True)
 
@@ -176,19 +183,26 @@ def _apply_patch() -> None:
     _orig_complete = DiscordAdapter.on_processing_complete
 
     async def _patched_complete(self, event, outcome):
-        try:
-            await _orig_complete(self, event, outcome)
-        finally:
-            if getattr(outcome, "name", "") != "SUCCESS":
-                return
-            source = getattr(event, "source", None)
-            chat_id = getattr(source, "thread_id", None) or getattr(source, "chat_id", None)
-            if chat_id:
-                await _dispatch_followup(self, chat_id, {})
+        # [diag] per-call sentinel (DEBUG): proves the runtime invokes this exact wrapper object.
+        logger.debug(
+            "status-line: [diag] completion hook fired outcome=%s runtime_class=%s class_id=%d",
+            getattr(outcome, "name", "?"), type(self).__module__, id(type(self)),
+        )
+        # No try/finally: a `return` in `finally` swallowed exceptions from the original hook.
+        await _orig_complete(self, event, outcome)
+        if getattr(outcome, "name", "") != "SUCCESS":
+            return
+        source = getattr(event, "source", None)
+        chat_id = getattr(source, "thread_id", None) or getattr(source, "chat_id", None)
+        if chat_id:
+            await _dispatch_followup(self, chat_id, {})
 
     DiscordAdapter.on_processing_complete = _patched_complete
     _PATCHED = True
-    logger.info("status-line: DiscordAdapter.on_processing_complete patched (deferred)")
+    logger.info("status-line: DiscordAdapter.on_processing_complete patched (deferred) "
+                "mod=%s class_id=%d method_id=%d",
+                getattr(adapter_mod, "__name__", "?"), id(DiscordAdapter),
+                id(DiscordAdapter.on_processing_complete))
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +256,11 @@ def _build_status_line() -> str:
     duration = _fmt_duration(stats["total_duration"])
 
     usage = stats.get("last_usage") or {}
-    input_tokens = usage.get("input_tokens", 0) or usage.get("prompt_tokens", 0) or 0
+    # prompt_tokens = true prompt occupancy (input + cache_read + cache_write).
+    # input_tokens is the BILLING figure with cached tokens subtracted — with
+    # prompt caching enabled it is a few hundred delta tokens on cached turns,
+    # which made ctx% read "<1%" forever. Always prefer the total.
+    input_tokens = usage.get("prompt_tokens", 0) or usage.get("input_tokens", 0) or 0
     output_tokens = usage.get("output_tokens", 0) or 0
     total_tokens = usage.get("total_tokens", 0) or 0
     cache_read = usage.get("cache_read_tokens", 0) or 0
